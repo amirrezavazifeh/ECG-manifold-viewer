@@ -240,7 +240,7 @@
     expects: fs, available_leads, signal_data, heartbeats_data, r_peaks, aami_labels, embeddings<br>
     drop one file, several files, or an entire folder (e.g. a <code>json/</code> folder of
     per-record exports) — a record dropdown appears in the header when there's more than
-    one, defaulting to record 100 if present
+    one, defaulting to record 119 if present
   </div>
 </div>
 
@@ -270,7 +270,6 @@
       &ldquo;Manifold Learning for Personalized and Label-Free Detection of Cardiac Arrhythmias,&rdquo;
       <em>Informatics in Medicine Unlocked</em>, 101770 (2026).
       DOI: <a href="https://doi.org/10.1016/j.imu.2026.101770" target="_blank" rel="noopener">10.1016/j.imu.2026.101770</a>
-      &middot; <a href="https://www.sciencedirect.com/science/article/pii/S2352914826000407" target="_blank" rel="noopener">Read on ScienceDirect</a>
     </p>
     <p>
       Data: MIT-BIH Arrhythmia Database, distributed by PhysioNet under the Open Data Commons
@@ -348,6 +347,7 @@ let scatterCells = {}; // key `${proj}_${leadIndex}` -> { ring, xScale, yScale, 
 let recordFiles = {};      // recordId (string, from filename) -> File, for all .json files
                             // currently loaded (single drop, multi-select, or a whole folder)
 let currentRecordId = null; // which recordFiles key is currently displayed
+const DEFAULT_RECORD = '119';   // record opened on load (falls back to the first record if missing)
 
 // ─── Data helpers ─────────────────────────────────────────────────────────────
 // Schema (dict-of-lead access, mirrors utils.py's LeadArray):
@@ -521,7 +521,7 @@ function setLoad(pct, msg) {
       const ids = sortRecordIds(Object.keys(recordFiles));
       buildRecordSelector(ids);
       document.getElementById('file-picker').style.display = 'none';
-      return loadRecordById(recordFiles['100'] ? '100' : ids[0]);
+      return loadRecordById(recordFiles[DEFAULT_RECORD] ? DEFAULT_RECORD : ids[0]);
     })
     .catch(() => {
       setLoad(10, 'Looking for ecg_data.json…');
@@ -702,7 +702,7 @@ function handleFiles(files) {
 
   buildRecordSelector(ids);
   document.getElementById('file-picker').style.display = 'none';
-  loadRecordById(recordFiles['100'] ? '100' : ids[0]);
+  loadRecordById(recordFiles[DEFAULT_RECORD] ? DEFAULT_RECORD : ids[0]);
 }
 
 // Populates/hides the header's record dropdown. Hidden entirely for a
@@ -720,7 +720,7 @@ function buildRecordSelector(ids) {
     opt.textContent = `Record ${id}`;
     sel.appendChild(opt);
   });
-  sel.value = recordFiles['100'] ? '100' : ids[0];
+  sel.value = recordFiles[DEFAULT_RECORD] ? DEFAULT_RECORD : ids[0];
   sel.style.display = 'inline-block';
 }
 
