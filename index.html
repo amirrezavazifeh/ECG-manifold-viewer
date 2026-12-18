@@ -74,6 +74,20 @@
     flex-shrink: 0; max-width: 160px;
   }
   .record-select:hover { border-color: var(--accent); }
+  /* Label-overlay toggle: colors embeddings + marked signals by beat label.
+     Disabled (greyed) when the loaded record carries no labels. */
+  .label-toggle {
+    display: flex; align-items: center; gap: 6px;
+    font-family: 'JetBrains Mono', monospace; font-size: 10px; color: var(--text);
+    padding: 6px 10px; background: var(--surface2); border: 1px solid var(--border2);
+    border-radius: 4px; cursor: pointer; user-select: none; white-space: nowrap; flex-shrink: 0;
+  }
+  .label-toggle:hover { border-color: var(--accent); }
+  .label-toggle input { accent-color: var(--accent); cursor: pointer; margin: 0; }
+  .label-toggle.disabled { opacity: 0.5; cursor: not-allowed; }
+  .label-toggle.disabled:hover { border-color: var(--border2); }
+  .label-toggle.disabled input { cursor: not-allowed; }
+  .legend-item.muted { font-style: italic; }
   .folder-link { text-decoration: underline; cursor: pointer; }
   .folder-link:hover { color: var(--accent); }
 
@@ -152,7 +166,7 @@
     overflow: hidden;
   }
   .strip-cell {
-    flex: 0 0 180px; display: flex;   /* strip height (header + plot); page scrolls if needed */ flex-direction: column; overflow: hidden;
+    flex: 0 0 190px; display: flex;   /* strip height (header + plot); page scrolls if needed */ flex-direction: column; overflow: hidden;
     border-bottom: 1px solid var(--border2);
   }
   .strip-cell:last-child { border-bottom: none; }
@@ -237,7 +251,9 @@
   </div>
   <input type="file" id="folder-input" webkitdirectory style="display:none;">
   <div style="font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--muted);margin-top:18px;max-width:520px;text-align:center;line-height:1.8;">
-    expects: fs, available_leads, signal_data, heartbeats_data, r_peaks, aami_labels, embeddings<br>
+    expects: fs, available_leads, signal_data, heartbeats_data, r_peaks, embeddings<br>
+    optional: aami_labels &mdash; leave it out for unlabeled signals; when present, labels can be
+    overlaid on the embeddings and marked strips (toggle in the header)<br>
     drop one file, several files, or an entire folder (e.g. a <code>json/</code> folder of
     per-record exports) — a record dropdown appears in the header when there's more than
     one, defaulting to record 119 if present
@@ -252,6 +268,11 @@
     <div class="subtitle" id="data-info">hover over points to inspect beats</div>
   </div>
   <div class="legend" id="legend"></div>
+  <label class="label-toggle" id="label-toggle" style="display:none;"
+         title="Color embeddings and marked signals by beat label">
+    <input type="checkbox" id="label-toggle-input" checked>
+    Overlay labels
+  </label>
   <select class="record-select" id="record-select" style="display:none;" title="Switch record"></select>
   <button class="load-new-btn" id="load-new-btn">↩ Load new data</button>
 </header>
@@ -312,6 +333,8 @@ const BADGE_LABELS = ['Normal','VEB','SVEB','Fusion','Unknown','Others'];
 const LEG_LABELS = CLASSES;
 
 const COLORS   = ['#00a846','#2060e0','#e02020','#8800dd','#e06000','#0099bb'];
+const UNLABELED_COLOR = '#4a5568';          // neutral color when labels are absent / hidden
+const DRAW_ORDER = [0,5,4,2,1,3];           // class draw order (rare classes drawn last = on top)
 
 // Generic 12-lead display names (utils.py's STANDARD_12_LEAD_ORDER)
 const LEAD_FULL_NAMES = {
@@ -349,6 +372,8 @@ let recordFiles = {};      // recordId (string, from filename) -> File, for all 
                             // currently loaded (single drop, multi-select, or a whole folder)
 let currentRecordId = null; // which recordFiles key is currently displayed
 const DEFAULT_RECORD = '119';   // record opened on load (falls back to the first record if missing)
+let showLabels = true;          // "Overlay labels" toggle — default ON, kept across record switches
+let labelsAvailable = false;    // does the current record carry usable labels? (set per record)
 
 // ─── Data helpers ─────────────────────────────────────────────────────────────
 // Schema (dict-of-lead access, mirrors utils.py's LeadArray):
@@ -356,9 +381,38 @@ const DEFAULT_RECORD = '119';   // record opened on load (falls back to the firs
 //   data.heartbeats_data[lead]    -> array of N arrays, each length window_len
 //   data.embeddings[method][lead] -> array of N [x, y] pairs
 //   data.r_peaks                  -> array of N sample indices, aligned with heartbeats
-//   data.aami_labels              -> array of N labels, aligned with heartbeats
+//   data.aami_labels              -> OPTIONAL array of N labels (0–5), aligned with heartbeats.
+//                                    Omit it (or set it to null) for unlabeled signals; individual
+//                                    null entries are treated as unlabeled beats.
 function getEmbedding(proj, lead) { return data.embeddings[proj][lead]; }
 function getRpeak(i) { return data.r_peaks[i]; }
+function nBeats() { return (data && data.r_peaks && data.r_peaks.length) || 0; }
+
+// Labels count as available only if there's one entry per beat and at least
+// one of them is a real label.
+function detectLabels() {
+  const L = data && data.aami_labels;
+  if (!Array.isArray(L) || !L.length) return false;
+  if (L.length !== nBeats()) {
+    console.warn(`aami_labels has ${L.length} entries but there are ${nBeats()} beats — ignoring labels.`);
+    return false;
+  }
+  return L.some(v => v !== null && v !== undefined && v !== '');
+}
+
+// The beat's class index regardless of the toggle, or null if unlabeled.
+// Out-of-range values fall into "Others".
+function rawLabel(i) {
+  if (!labelsAvailable) return null;
+  const v = data.aami_labels[i];
+  if (v === null || v === undefined || v === '') return null;
+  const l = Number(v);
+  return (Number.isInteger(l) && l >= 0 && l < CLASSES.length) ? l : CLASSES.length - 1;
+}
+function labelsVisible() { return showLabels && labelsAvailable; }
+// The label to *display* for beat i: null when labels are hidden or absent.
+function labelOf(i) { return labelsVisible() ? rawLabel(i) : null; }
+function colorOf(label) { return label === null ? UNLABELED_COLOR : COLORS[label]; }
 
 // Segment boundaries (lead-independent — every lead shares the same R-peaks):
 //   seg_start = rp - round((rp - prev_rp) / 3)
@@ -392,6 +446,7 @@ function getStrip(lead, beatIdx) {
 function setDerivedConstants() {
   FS = data.fs || 360;
   WIN_SAMP = WIN_SEC * FS;
+  labelsAvailable = detectLabels();
 }
 
 // ─── Layout construction (embeddings grid + beat/strip panels) ────────────────
@@ -489,13 +544,13 @@ function buildStripsGridDom() {
 // rate, beat count, leads, and any available age/sex metadata.
 function buildHeaderInfo() {
   const meta = data.metadata || {};
-  const nBeats = (data.r_peaks && data.r_peaks.length) || (data.aami_labels && data.aami_labels.length) || 0;
   const leadsStr = `Leads [${LEADS.join(', ')}]`;
   let extra = '';
   if (meta.age !== undefined && meta.age !== null) extra += ` · age ${meta.age}`;
   if (meta.sex_text) extra += ` · sex ${meta.sex_text}`;
+  if (!labelsAvailable) extra += ' · unlabeled';
   document.getElementById('data-info').textContent =
-    `${nBeats.toLocaleString()} beats · ${leadsStr} · fs ${FS} Hz${extra}`;
+    `${nBeats().toLocaleString()} beats · ${leadsStr} · fs ${FS} Hz${extra}`;
 }
 
 // ─── Loading helpers ──────────────────────────────────────────────────────────
@@ -770,9 +825,10 @@ function loadRecordById(id) {
 // ─── Load new data ────────────────────────────────────────────────────────────
 document.getElementById('load-new-btn').addEventListener('click', () => {
   data = null; activeIdx = null; LEADS = []; scatterCells = {};
-  recordFiles = {}; currentRecordId = null;
+  recordFiles = {}; currentRecordId = null; labelsAvailable = false;
   const sel = document.getElementById('record-select');
   sel.innerHTML = ''; sel.style.display = 'none';
+  document.getElementById('label-toggle').style.display = 'none';
   document.getElementById('main-grid').innerHTML = '';
   document.getElementById('strips-grid').innerHTML = '';
   document.getElementById('legend').innerHTML = '';
@@ -790,20 +846,60 @@ function loadData(d) {
   setTimeout(() => {
     document.getElementById('loading-overlay').style.display = 'none';
     buildLegend();
+    syncLabelToggle();
     buildAllScatters();
   }, 30);
 }
 
 // ─── Legend ───────────────────────────────────────────────────────────────────
+// Class legend when labels are overlaid; a single neutral entry otherwise.
 function buildLegend() {
   const leg = document.getElementById('legend');
   leg.innerHTML = '';
-  LEG_LABELS.forEach((lbl, i) => {
+  const addItem = (color, text, muted) => {
     const item = document.createElement('div');
-    item.className = 'legend-item';
-    item.innerHTML = `<div class="legend-dot" style="background:${COLORS[i]}"></div>${lbl}`;
+    item.className = 'legend-item' + (muted ? ' muted' : '');
+    item.innerHTML = `<div class="legend-dot" style="background:${color}"></div>${text}`;
     leg.appendChild(item);
+  };
+
+  if (!labelsAvailable) { addItem(UNLABELED_COLOR, 'Beat (no labels in this record)', true); return; }
+  if (!showLabels)      { addItem(UNLABELED_COLOR, 'Beat (label overlay off)', true); return; }
+
+  LEG_LABELS.forEach((lbl, i) => addItem(COLORS[i], lbl, false));
+  const anyUnlabeled = data.aami_labels.some(v => v === null || v === undefined || v === '');
+  if (anyUnlabeled) addItem(UNLABELED_COLOR, 'Unlabeled', true);
+}
+
+// ─── Label overlay toggle ─────────────────────────────────────────────────────
+// Keeps the header checkbox in step with the current record: shown once data
+// is loaded, disabled when the record has no labels.
+function syncLabelToggle() {
+  const wrap  = document.getElementById('label-toggle');
+  const input = document.getElementById('label-toggle-input');
+  wrap.style.display = data ? 'flex' : 'none';
+  input.disabled = !labelsAvailable;
+  input.checked  = labelsVisible();
+  wrap.classList.toggle('disabled', !labelsAvailable);
+  wrap.title = labelsAvailable
+    ? 'Color embeddings and marked signals by beat label'
+    : 'This record has no aami_labels — nothing to overlay';
+}
+
+document.getElementById('label-toggle-input').addEventListener('change', (e) => {
+  showLabels = e.target.checked;
+  applyLabelOverlay();
+});
+
+// Re-colors everything in place (no re-layout, so each plot keeps its zoom).
+function applyLabelOverlay() {
+  if (!data) return;
+  buildLegend();
+  syncLabelToggle();
+  Object.values(scatterCells).forEach(cell => {
+    cell.g.selectAll('circle.pt').attr('fill', i => colorOf(labelOf(i)));
   });
+  if (activeIdx !== null) showBeat(activeIdx);
 }
 
 // ─── Scatter plots: one per (projection, lead) combination, 3 x 2 = 6 total ───
@@ -849,7 +945,7 @@ function buildScatterCell(proj, li, lead) {
   const inset = side * 0.11;               // slightly larger margin so both the
   const plotSide = side - inset * 2;       // card border and tick numbers have room
 
-  const embed = getEmbedding(proj, lead), labels = data.aami_labels;
+  const embed = getEmbedding(proj, lead);
   const xExt = d3.extent(embed, d => d[0]), yExt = d3.extent(embed, d => d[1]);
   let xSpan = (xExt[1] - xExt[0]) || 1, ySpan = (yExt[1] - yExt[0]) || 1;
   const pad = 0.10;
@@ -888,34 +984,39 @@ function buildScatterCell(proj, li, lead) {
   const ring = g.append('circle').attr('fill','none').attr('stroke-width',1.3)
     .attr('pointer-events','none').attr('opacity',0).attr('r',5);
 
-  const order = [0,5,4,2,1,3], indices = d3.range(embed.length);
+  // Draw order: when labels exist, rare classes are drawn last so they sit on
+  // top of the dense Normal cluster. Based on the raw labels (not the toggle),
+  // so switching the overlay only re-colors points and never re-stacks them.
+  const indices = d3.range(embed.length);
+  if (labelsAvailable) {
+    const rank = i => { const l = rawLabel(i); return l === null ? -1 : DRAW_ORDER.indexOf(l); };
+    indices.sort((a, b) => rank(a) - rank(b));
+  }
   const BASE_R = 0.9, HOVER_R = 2.0, MAX_BASE_R = 5, MAX_HOVER_R = 7.5;
   let currentK = 1;   // current zoom scale for this cell — dot radius grows with it
   const baseR  = () => Math.min(BASE_R * currentK, MAX_BASE_R);
   const hoverR = () => Math.min(HOVER_R * currentK, MAX_HOVER_R);
 
-  order.forEach(cls => {
-    g.selectAll(`.dot-${proj}-${li}-${cls}`)
-      .data(indices.filter(i => labels[i] === cls))
-      .enter().append('circle')
-        .attr('class', 'pt')
-        .attr('cx', i => xScale(embed[i][0])).attr('cy', i => yScale(embed[i][1]))
-        .attr('r', BASE_R).attr('fill', COLORS[cls]).attr('fill-opacity',0.7)
-        .attr('stroke','none').style('cursor','crosshair')
-        .on('mouseover', function(event, i) {
-          showBeat(i);
-          d3.select(this).attr('fill-opacity',1).attr('r', hoverR()).style('filter', `url(#${glowId})`);
-        })
-        .on('mousemove', (event, i) => updateTooltip(event, i))
-        .on('mouseout', function() {
-          d3.select(this).attr('fill-opacity',0.7).attr('r', baseR()).style('filter',null);
-          clearAllRings();
-          hideTooltip();
-        });
-  });
+  g.selectAll(null)
+    .data(indices)
+    .enter().append('circle')
+      .attr('class', 'pt')
+      .attr('cx', i => xScale(embed[i][0])).attr('cy', i => yScale(embed[i][1]))
+      .attr('r', BASE_R).attr('fill', i => colorOf(labelOf(i))).attr('fill-opacity',0.7)
+      .attr('stroke','none').style('cursor','crosshair')
+      .on('mouseover', function(event, i) {
+        showBeat(i);
+        d3.select(this).attr('fill-opacity',1).attr('r', hoverR()).style('filter', `url(#${glowId})`);
+      })
+      .on('mousemove', (event, i) => updateTooltip(event, i))
+      .on('mouseout', function() {
+        d3.select(this).attr('fill-opacity',0.7).attr('r', baseR()).style('filter',null);
+        clearAllRings();
+        hideTooltip();
+      });
 
   const cellKey = `${proj}_${li}`;
-  scatterCells[cellKey] = { ring, xScale, yScale, embed };
+  scatterCells[cellKey] = { ring, xScale, yScale, embed, g };
 
   // ── Zoom/pan: lets you zoom into a dense cluster to pick apart
   // individual points, or zoom out (scroll/drag) to reach every point.
@@ -959,7 +1060,7 @@ function highlightAll(idx, label) {
     if (!coords) return;
     cell.ring
       .attr('cx', cell.xScale(coords[0])).attr('cy', cell.yScale(coords[1]))
-      .attr('stroke', COLORS[label]).attr('opacity',1);
+      .attr('stroke', colorOf(label)).attr('opacity',1);
   });
 }
 function clearAllRings() {
@@ -969,7 +1070,8 @@ function clearAllRings() {
 // ─── Tooltip ──────────────────────────────────────────────────────────────────
 const tooltip = document.getElementById('tooltip');
 function updateTooltip(event, i) {
-  tooltip.textContent = `#${i} · ${CLASSES[data.aami_labels[i]]}`;
+  const label = labelOf(i);
+  tooltip.textContent = `#${i} · R ${fmtSec(getRpeak(i))}` + (label !== null ? ` · ${CLASSES[label]}` : '');
   tooltip.style.opacity = 1;
   tooltip.style.left = (event.clientX + 14) + 'px';
   tooltip.style.top  = (event.clientY - 28) + 'px';
@@ -996,7 +1098,7 @@ function enableStripDragScroll(el) {
 function showBeat(idx) {
   if (!data) return;
   activeIdx = idx;
-  const label = data.aami_labels[idx];
+  const label = labelOf(idx);   // null when labels are hidden or absent
   const { seg_start, seg_end } = getSegBounds(idx);
 
   LEADS.forEach((lead, li) => {
@@ -1094,9 +1196,10 @@ function drawSegmented(idx, label, lead, li) {
   // Class label now lives beneath the chart (see beat-plot-label), not as
   // an in-chart watermark, so it never overlaps the axis/tick numbers.
   const classLabelEl = document.getElementById(`beat-class-${li}`);
+  // With labels hidden/absent it just shows the beat number in neutral grey.
   if (classLabelEl) {
-    classLabelEl.textContent = CLASSES[label];
-    classLabelEl.style.color = COLORS[label];
+    classLabelEl.textContent = label !== null ? `${CLASSES[label]} · #${idx}` : `Beat #${idx}`;
+    classLabelEl.style.color = label !== null ? COLORS[label] : 'var(--muted)';
   }
 }
 
@@ -1112,7 +1215,17 @@ function drawStrip(idx, label, seg_start, seg_end, lead, li) {
 
   const viewportW = container.clientWidth;
   const H = container.clientHeight;
-  const m = { top: 12, right: 22, bottom: 20, left: 56 };
+  // Top margin holds two text rows: the selected beat's R-peak time (upper)
+  // and the per-beat label badges (lower).
+  const m = { top: 26, right: 22, bottom: 20, left: 56 };
+  const labelColor = colorOf(label);
+  const overlayOn  = labelsVisible();
+
+  const hintEl = document.getElementById(`strip-hint-${li}`);
+  if (hintEl) {
+    hintEl.textContent = `fs = ${FS} Hz · shaded = segmented beat` +
+      (overlayOn ? ' · badges = beat labels' : '') + ' · drag or scroll to pan';
+  }
 
   // Render at a fixed px/second density (wider than the visible viewport when
   // the strip covers more than a few seconds), so the browser's native
@@ -1155,28 +1268,51 @@ function drawStrip(idx, label, seg_start, seg_end, lead, li) {
       .attr('x', xScale(clipTStart)).attr('y', 0)
       .attr('width',  xScale(clipTEnd) - xScale(clipTStart))
       .attr('height', h)
-      .attr('fill', COLORS[label]).attr('opacity', 0.10);
+      .attr('fill', labelColor).attr('opacity', 0.10);
 
     // Left boundary (solid, not dashed)
     g.append('line')
       .attr('x1',xScale(clipTStart)).attr('x2',xScale(clipTStart)).attr('y1',0).attr('y2',h)
-      .attr('stroke',COLORS[label]).attr('stroke-width',1.2).attr('opacity',0.55);
+      .attr('stroke',labelColor).attr('stroke-width',1.2).attr('opacity',0.55);
     // Right boundary
     g.append('line')
       .attr('x1',xScale(clipTEnd)).attr('x2',xScale(clipTEnd)).attr('y1',0).attr('y2',h)
-      .attr('stroke',COLORS[label]).attr('stroke-width',1.2).attr('opacity',0.55);
+      .attr('stroke',labelColor).attr('stroke-width',1.2).attr('opacity',0.55);
   }
 
-  // ── R-peak: small triangle marker at top of plot (no vertical line) ───────
+  // ── Every R-peak in the window: small tick, plus a label badge when the
+  // overlay is on, so neighbouring beats' labels read in context ──────────
+  const rp = data.r_peaks;
+  const lo = d3.bisectLeft(rp, startSample);
+  const hi = d3.bisectRight(rp, startSample + strip.length - 1);
+  for (let j = lo; j < hi; j++) {
+    const lj = labelOf(j);
+    const cj = colorOf(lj);
+    const xj = xScale(rp[j] / FS);
+    if (j !== idx) {
+      g.append('line').attr('x1', xj).attr('x2', xj).attr('y1', 0).attr('y2', 5)
+        .attr('stroke', cj).attr('stroke-width', 1.5).attr('opacity', 0.7);
+    }
+    if (overlayOn && lj !== null) {
+      g.append('text').attr('x', xj).attr('y', -4).attr('text-anchor', 'middle')
+        .style('font-family',"'JetBrains Mono',monospace")
+        .style('font-size', j === idx ? '8px' : '7.5px')
+        .style('font-weight', j === idx ? '700' : '600')
+        .attr('fill', cj).attr('opacity', j === idx ? 1 : 0.8)
+        .text(BADGE_LABELS[lj]);
+    }
+  }
+
+  // ── Selected R-peak: triangle marker at top of plot (no vertical line) ───
   const tRpeak = rpeakSample / FS;
   const xR = xScale(tRpeak);
   // Downward-pointing triangle above the signal area
   g.append('polygon')
     .attr('points', `${xR-5},0 ${xR+5},0 ${xR},8`)
-    .attr('fill', COLORS[label]).attr('opacity', 0.85);
-  g.append('text').attr('x', xR).attr('y', -2).attr('text-anchor','middle')
+    .attr('fill', labelColor).attr('opacity', 0.85);
+  g.append('text').attr('x', xR).attr('y', overlayOn ? -15 : -4).attr('text-anchor','middle')
     .style('font-family',"'JetBrains Mono',monospace").style('font-size','7px')
-    .attr('fill', COLORS[label]).attr('opacity',0.85)
+    .attr('fill', labelColor).attr('opacity',0.85)
     .text(`R  ${fmtSec(rpeakSample)}`);
 
   // ── Signal — black ────────────────────────────────────────────────────────
@@ -1206,10 +1342,12 @@ function drawStrip(idx, label, seg_start, seg_end, lead, li) {
     .style('font-family',"'JetBrains Mono',monospace").style('font-size','10px').attr('fill','#888')
     .text('amplitude');
 
-  // Class watermark
-  g.append('text').attr('x',w-4).attr('y',12).attr('text-anchor','end')
-    .style('font-family',"'Inter',sans-serif").style('font-size','9.5px').style('font-weight','700')
-    .attr('fill',COLORS[label]).attr('opacity',0.35).text(CLASSES[label]);
+  // Class watermark (only when the label overlay is on)
+  if (label !== null) {
+    g.append('text').attr('x',w-4).attr('y',12).attr('text-anchor','end')
+      .style('font-family',"'Inter',sans-serif").style('font-size','9.5px').style('font-weight','700')
+      .attr('fill',labelColor).attr('opacity',0.35).text(CLASSES[label]);
+  }
 
   // Center the scrollable viewport on the R-peak of the selected beat
   const targetScrollLeft = m.left + xR - viewportW / 2;
